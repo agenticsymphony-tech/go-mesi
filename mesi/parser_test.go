@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/quick"
+	"testing/synctest"
 	"time"
 )
 
@@ -320,68 +321,60 @@ func TestNilHTTPClientFallsBackToDefault(t *testing.T) {
 	}
 }
 
+type gatedFragmentTransport struct {
+	release <-chan struct{}
+}
+
+func (gt gatedFragmentTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-gt.release
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader("fragment" + r.URL.Path)),
+	}, nil
+}
+
 func TestMESIParseWorkerPoolRespectsMaxWorkers(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping concurrency test in short mode")
 	}
 
-	const maxWorkers = 2
+	synctest.Test(t, func(t *testing.T) {
+		const maxWorkers = 2
+		release := make(chan struct{})
+		transport := &countingTransport{rt: gatedFragmentTransport{release: release}}
 
-	// Handlers hold until maxWorkers of them are running, so the overlap is
-	// forced instead of hoped for with a sleep. The fallback timeout only
-	// fires when the pool is serialised, and then the lower-bound assertion
-	// below fails instead of hanging the test.
-	var arrived atomic.Int64
-	released := make(chan struct{})
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(released) }) }
+		config := CreateDefaultConfig()
+		config.MaxWorkers = maxWorkers
+		config.MaxDepth = 1
+		config.BlockPrivateIPs = false
+		// Disable the HTTP semaphore so it cannot hide extra workers.
+		config.MaxConcurrentRequests = 0
+		config.HTTPClient = &http.Client{Transport: transport}
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if arrived.Add(1) >= maxWorkers {
-			release()
+		const includes = 10
+		var input string
+		for i := 0; i < includes; i++ {
+			input += `<!--esi <esi:include src="/` + strconv.Itoa(i) + `"/>-->`
 		}
-		select {
-		case <-released:
-		case <-time.After(2 * time.Second):
+
+		done := make(chan string)
+		go func() { done <- MESIParse(input, config) }()
+
+		// Wait until all runnable workers reach the gate before any request completes.
+		synctest.Wait()
+		if got := transport.cur.Load(); got != maxWorkers {
+			t.Errorf("concurrent includes before release = %d, want %d (MaxWorkers=%d)", got, maxWorkers, maxWorkers)
 		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("fragment" + r.URL.Path))
-	}))
-	defer server.Close()
+		close(release)
 
-	transport := &countingTransport{rt: http.DefaultTransport}
-
-	config := CreateDefaultConfig()
-	config.MaxWorkers = 2
-	config.DefaultUrl = server.URL + "/"
-	config.MaxDepth = 1
-	config.BlockPrivateIPs = false
-	// Disable HTTP-level semaphore to test worker pool independently
-	config.MaxConcurrentRequests = 0
-	config.HTTPClient = &http.Client{Transport: transport}
-
-	const includes = 10
-	var input string
-	for i := 0; i < includes; i++ {
-		input += `<!--esi <esi:include src="` + server.URL + `/` + strconv.Itoa(i) + `"/>-->`
-	}
-
-	result := MESIParse(input, config)
-
-	for i := 0; i < includes; i++ {
-		want := "fragment/" + strconv.Itoa(i)
-		if !strings.Contains(result, want) {
-			t.Errorf("result %q is missing %q", result, want)
+		result := <-done
+		for i := 0; i < includes; i++ {
+			want := "fragment/" + strconv.Itoa(i)
+			if !strings.Contains(result, want) {
+				t.Errorf("result %q is missing %q", result, want)
+			}
 		}
-	}
-
-	mc := transport.max.Load()
-	if mc > maxWorkers {
-		t.Errorf("max concurrent includes = %d, want <= %d (MaxWorkers=%d)", mc, maxWorkers, maxWorkers)
-	}
-	if mc != maxWorkers {
-		t.Errorf("max concurrent includes = %d, expected the worker pool to reach %d", mc, maxWorkers)
-	}
+	})
 }
 
 func TestMESIParseMixedStaticAndESI(t *testing.T) {
